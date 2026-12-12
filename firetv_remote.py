@@ -322,16 +322,25 @@ class FireTVStreamBridge:
         rc, out, _ = self._adb(["-s", self.device, "shell", "cat /proc/bus/input/devices"], timeout=5)
         if rc == 0:
             curr_name = ""
+            kbd_candidates = []
             for line in out.splitlines():
                 if line.startswith("N: Name="):
                     curr_name = line.lower()
                 elif line.startswith("H: Handlers="):
                     m = re.search(r"event\d+", line)
                     if m:
-                        if "kcmouse" in curr_name:
-                            self.mouse_node = f"/dev/input/{m.group(0)}"
+                        node = f"/dev/input/{m.group(0)}"
+                        if "kcmouse" in curr_name or "mouse" in curr_name:
+                            self.mouse_node = node
                         elif "amzkeyboard" in curr_name:
-                            self.kbd_node = f"/dev/input/{m.group(0)}"
+                            kbd_candidates.insert(0, (0, node))
+                        elif "amazon fire tv remote" in curr_name or "fire tv remote" in curr_name:
+                            kbd_candidates.append((1, node))
+                        elif "keyboard" in curr_name or "remote" in curr_name:
+                            kbd_candidates.append((2, node))
+            if kbd_candidates:
+                kbd_candidates.sort(key=lambda item: item[0])
+                self.kbd_node = kbd_candidates[0][1]
         return True
 
     def _ensure_remote_listeners(self):
@@ -380,6 +389,12 @@ class FireTVStreamBridge:
                 try:
                     self.mouse_sock = self._open_tcp(ip, MOUSE_PORT)
                     self.kbd_sock = self._open_tcp(ip, KBD_PORT)
+                    syn = pack_event(EV_SYN, SYN_REPORT, 0, self.is_64bit)
+                    self.mouse_sock.sendall(syn)
+                    self.kbd_sock.sendall(syn)
+                    time.sleep(0.25)
+                    if self._socket_closed(self.mouse_sock) or self._socket_closed(self.kbd_sock):
+                        raise OSError("Remote listener exited immediately")
                     self.device_ip = ip
                     self.device = f"{ip}:{ADB_PORT}"
                     self.last_io_ts = time.monotonic()
