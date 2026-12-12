@@ -517,19 +517,24 @@ class FireTVStreamBridge:
 
     def _run_worker(self):
         self.connect()
+        pending = None
         while not self.stop_event.is_set():
-            try:
-                target, payload_fn = self.q.get(timeout=1.0)
-            except queue.Empty:
-                if time.monotonic() - self.last_io_ts >= 3.0:
-                    if not self._ensure_connected():
-                        time.sleep(2.0)
-                        continue
-                    hb = pack_event(EV_SYN, SYN_REPORT, 0, self.is_64bit)
-                    if not (self._send_payload("mouse", hb) and self._send_payload("kbd", hb)):
-                        self.status_cb("Connection lost — reconnecting...")
-                        self.connect()
-                continue
+            if pending is not None:
+                target, payload_fn = pending
+                pending = None
+            else:
+                try:
+                    target, payload_fn = self.q.get(timeout=1.0)
+                except queue.Empty:
+                    if time.monotonic() - self.last_io_ts >= 3.0:
+                        if not self._ensure_connected():
+                            time.sleep(2.0)
+                            continue
+                        hb = pack_event(EV_SYN, SYN_REPORT, 0, self.is_64bit)
+                        if not (self._send_payload("mouse", hb) and self._send_payload("kbd", hb)):
+                            self.status_cb("Connection lost — reconnecting...")
+                            self.connect()
+                    continue
 
             if target == "RECONNECT":
                 self.preferred_ip = payload_fn.strip()
@@ -546,7 +551,24 @@ class FireTVStreamBridge:
                     if keycode in ADB_KEYEVENT_MAP:
                         self._adb_shell_cmd(f"input keyevent {ADB_KEYEVENT_MAP[keycode]}")
                     elif ch:
-                        self._adb_shell_cmd(f"input text {shlex.quote(ch)}")
+                        buf = [ch]
+                        time.sleep(0.045)
+                        while len(buf) < 40:
+                            try:
+                                t2, p2 = self.q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if (
+                                t2 == "kbd_tap"
+                                and p2[0] not in REMOTE_TCP_KEYS
+                                and p2[0] not in ADB_KEYEVENT_MAP
+                                and p2[2]
+                            ):
+                                buf.append(p2[2])
+                            else:
+                                pending = (t2, p2)
+                                break
+                        self._adb_shell_cmd(f"input text {shlex.quote(''.join(buf))}")
                     continue
                 eff_code = KEY_DPAD_CENTER if (keycode == KEY_SELECT and not self.kbd_is_alphabetic) else keycode
                 payload = self._build_key_tap(eff_code, shift)(self.is_64bit)
