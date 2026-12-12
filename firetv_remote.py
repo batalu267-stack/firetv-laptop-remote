@@ -11,6 +11,7 @@ import os
 import queue
 import re
 import select
+import shlex
 import shutil
 import socket
 import struct
@@ -153,6 +154,23 @@ KEY_BACK = 158
 KEY_PLAYPAUSE = 164
 KEY_HOMEPAGE = 172
 KEY_SELECT = 0x161
+KEY_DPAD_CENTER = 0x60
+
+REMOTE_TCP_KEYS = {
+    KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT,
+    KEY_BACK, KEY_HOMEPAGE, KEY_MENU, KEY_PLAYPAUSE,
+    KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_SELECT,
+}
+
+ADB_KEYEVENT_MAP = {
+    KEY_BACKSPACE: 67,
+    KEY_ENTER: 66,
+    KEY_TAB: 61,
+    KEY_SPACE: 62,
+    KEY_DELETE: 112,
+    KEY_PAGEUP: 92,
+    KEY_PAGEDOWN: 93,
+}
 
 CHAR_MAP = {
     "a": (KEY_A, False), "b": (KEY_B, False), "c": (KEY_C, False),
@@ -245,7 +263,9 @@ class FireTVStreamBridge:
         self.kbd_sock = None
         self.mouse_node = "/dev/input/event3"
         self.kbd_node = "/dev/input/event5"
+        self.kbd_is_alphabetic = False
         self.is_64bit = False
+        self._adb_shell_proc = None
         self.q = queue.Queue()
         self.stop_event = threading.Event()
         self.last_io_ts = 0.0
@@ -340,7 +360,10 @@ class FireTVStreamBridge:
                             kbd_candidates.append((2, node))
             if kbd_candidates:
                 kbd_candidates.sort(key=lambda item: item[0])
-                self.kbd_node = kbd_candidates[0][1]
+                best_prio, self.kbd_node = kbd_candidates[0]
+                self.kbd_is_alphabetic = best_prio in (0, 2)
+            else:
+                self.kbd_is_alphabetic = False
         return True
 
     def _ensure_remote_listeners(self):
@@ -378,6 +401,36 @@ class FireTVStreamBridge:
                     pass
         self.mouse_sock = None
         self.kbd_sock = None
+
+    def _close_adb_shell(self):
+        if self._adb_shell_proc is not None:
+            try:
+                self._adb_shell_proc.terminate()
+            except OSError:
+                pass
+            self._adb_shell_proc = None
+
+    def _adb_shell_cmd(self, cmd: str) -> bool:
+        if not self.device:
+            return False
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for _ in range(2):
+            try:
+                if self._adb_shell_proc is None or self._adb_shell_proc.poll() is not None:
+                    self._adb_shell_proc = subprocess.Popen(
+                        [ADB_PATH, "-s", self.device, "shell"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        creationflags=flags,
+                    )
+                self._adb_shell_proc.stdin.write(cmd + "\n")
+                self._adb_shell_proc.stdin.flush()
+                return True
+            except OSError:
+                self._close_adb_shell()
+        return False
 
     def connect(self):
         self._close_sockets()
@@ -480,17 +533,40 @@ class FireTVStreamBridge:
 
             if target == "RECONNECT":
                 self.preferred_ip = payload_fn.strip()
+                self._close_adb_shell()
                 self.connect()
                 continue
 
             if not self._ensure_connected():
                 continue
 
-            payload = payload_fn(self.is_64bit)
+            if target == "kbd_tap":
+                keycode, shift, ch = payload_fn
+                if not self.kbd_is_alphabetic and keycode not in REMOTE_TCP_KEYS:
+                    if keycode in ADB_KEYEVENT_MAP:
+                        self._adb_shell_cmd(f"input keyevent {ADB_KEYEVENT_MAP[keycode]}")
+                    elif ch:
+                        self._adb_shell_cmd(f"input text {shlex.quote(ch)}")
+                    continue
+                eff_code = KEY_DPAD_CENTER if (keycode == KEY_SELECT and not self.kbd_is_alphabetic) else keycode
+                payload = self._build_key_tap(eff_code, shift)(self.is_64bit)
+                target = "kbd"
+            elif target == "adb_text":
+                self._adb_shell_cmd(f"input text {shlex.quote(payload_fn)}")
+                continue
+            else:
+                payload = payload_fn(self.is_64bit)
+
             if not self._send_payload(target, payload):
                 self.status_cb("Connection lost — reconnecting...")
                 if self.connect():
-                    self._send_payload(target, payload_fn(self.is_64bit))
+                    if target == "kbd" and isinstance(payload_fn, tuple):
+                        keycode, shift, _ = payload_fn
+                        eff_code = KEY_DPAD_CENTER if (keycode == KEY_SELECT and not self.kbd_is_alphabetic) else keycode
+                        payload = self._build_key_tap(eff_code, shift)(self.is_64bit)
+                    else:
+                        payload = payload_fn(self.is_64bit)
+                    self._send_payload(target, payload)
 
     def send_mouse_move(self, dx: int, dy: int):
         events = []
@@ -509,7 +585,7 @@ class FireTVStreamBridge:
         if steps:
             self.q.put(("mouse", lambda is64: syn_packet([(EV_REL, REL_WHEEL, steps)], is64)))
 
-    def send_key_tap(self, keycode: int, shift: bool = False):
+    def _build_key_tap(self, keycode: int, shift: bool = False):
         def build(is64: bool) -> bytes:
             if shift:
                 return (
@@ -519,14 +595,23 @@ class FireTVStreamBridge:
                     + syn_packet([(EV_KEY, KEY_LEFTSHIFT, 0)], is64)
                 )
             return syn_packet([(EV_KEY, keycode, 1)], is64) + syn_packet([(EV_KEY, keycode, 0)], is64)
+        return build
 
-        self.q.put(("kbd", build))
+    def send_key_tap(self, keycode: int, shift: bool = False, char: str = ""):
+        self.q.put(("kbd_tap", (keycode, shift, char)))
 
     def type_string(self, text: str):
+        if not self.kbd_is_alphabetic:
+            for part in text.split("\n"):
+                if part:
+                    self.q.put(("adb_text", part))
+                if "\n" in text:
+                    self.send_key_tap(KEY_ENTER)
+            return
         for ch in text:
             mapping = CHAR_MAP.get(ch)
             if mapping:
-                self.send_key_tap(mapping[0], mapping[1])
+                self.send_key_tap(mapping[0], mapping[1], char=ch)
                 time.sleep(0.012)
 
     def reconnect(self, ip: str = ""):
@@ -534,6 +619,7 @@ class FireTVStreamBridge:
 
     def close(self):
         self.stop_event.set()
+        self._close_adb_shell()
         self._close_sockets()
 
 
@@ -823,7 +909,7 @@ class FireTVRemoteApp:
 
         if event.char and event.char in CHAR_MAP:
             code, shift = CHAR_MAP[event.char]
-            self.bridge.send_key_tap(code, shift)
+            self.bridge.send_key_tap(code, shift, char=event.char)
             return "break"
 
     def _on_close(self):
